@@ -103,7 +103,7 @@ function buildCreatedKeyboard(task) {
   if (task.type === 'task') {
     kb.text('✅ Xong', `t:done:${task.id}`);
   } else {
-    kb.text('📅 Gắn lịch', `r:askdate:${task.id}`);
+    kb.text('📅 Gắn lịch', `r:askdate:${task.id}`).text('🤖 Chia task', `p:askai:${task.id}`);
   }
   kb.text('🗑️ Xóa', `t:del:${task.id}`);
   return kb;
@@ -305,6 +305,148 @@ function formatMorningDigest({ overdue, today, upcoming, timeZone, nowMs }) {
   return lines.join('\n').trim();
 }
 
+function formatDraftCard(draft, { timeZone, nowMs = Date.now() } = {}) {
+  const lines = [
+    `🤖 <b>KẾ HOẠCH GỢI Ý (#${draft.id})</b>`,
+    `🎯 <i>${escapeHtml(draft.goal)}</i>`,
+    ''
+  ];
+
+  draft.items.forEach((item, idx) => {
+    const badge = PRIORITY_BADGE[item.priority] || '🟡';
+    const timeStr = formatFriendlyVi(item.dueAt, timeZone, nowMs);
+    const durPart = item.estimatedMinutes ? ` · ⏱️ ${item.estimatedMinutes}p` : '';
+    const tagsPart = item.tags?.length ? ` · ${formatTagsHtml(item.tags)}` : '';
+    lines.push(`${idx + 1}. ${badge} <b>${escapeHtml(item.title)}</b>`);
+    lines.push(`   ⏰ ${escapeHtml(timeStr)}${durPart}${tagsPart}`);
+  });
+
+  lines.push('');
+  lines.push('<i>Bấm xác nhận để lưu vào danh sách việc &amp; bật nhắc nhở:</i>');
+  return lines.join('\n');
+}
+
+function buildDraftKeyboard(draft) {
+  const kb = new InlineKeyboard();
+  kb.text(`✅ Lưu tất cả (${draft.items.length})`, `p:ok:${draft.id}`).row();
+
+  if (draft.items.length > 1) {
+    const dropLimit = Math.min(draft.items.length, 5);
+    for (let i = 0; i < dropLimit; i += 1) {
+      kb.text(`❌ #${i + 1}`, `p:drop:${draft.id}:${i}`);
+    }
+    kb.row();
+    if (draft.items.length > 5) {
+      for (let i = 5; i < Math.min(draft.items.length, 10); i += 1) {
+        kb.text(`❌ #${i + 1}`, `p:drop:${draft.id}:${i}`);
+      }
+      kb.row();
+    }
+  }
+
+  kb.text('📅 Dời sang mai', `p:tom:${draft.id}`)
+    .text('✏️ Chỉnh sửa', `p:revise:${draft.id}`)
+    .text('🗑️ Hủy', `p:cancel:${draft.id}`);
+
+  return kb;
+}
+
+function formatConfirmedDraftMessage(draft, createdTasks, { timeZone, nowMs = Date.now() } = {}) {
+  const lines = [
+    `✅ <b>Đã lưu ${createdTasks.length} task từ kế hoạch #${draft.id}</b>`,
+    `🎯 <i>${escapeHtml(draft.goal)}</i>`,
+    ''
+  ];
+  for (const t of createdTasks) {
+    const badge = PRIORITY_BADGE[t.priority] || '🟡';
+    const timeStr = formatFriendlyVi(t.due_at, timeZone, nowMs);
+    lines.push(`• ${badge} <code>#${t.id}</code> ${escapeHtml(t.title)} — <i>${escapeHtml(timeStr)}</i>`);
+  }
+  return lines.join('\n');
+}
+
+function buildBulkUndoKeyboard() {
+  return new InlineKeyboard().text('↩️ Hoàn tác đợt này', 'imp:undo');
+}
+
+function formatBulkSavedCard({ createdTasks, taskCount, noteCount, truncatedCount = 0, timeZone, nowMs = Date.now() }) {
+  const lines = [
+    `📦 <b>Đã import ${createdTasks.length} mục</b> (${taskCount} Task · ${noteCount} Note)`,
+    ''
+  ];
+
+  const visible = createdTasks.slice(0, 15);
+  for (const t of visible) {
+    const icon = t.type === 'task' ? '📌' : '📝';
+    const badge = PRIORITY_BADGE[t.priority] || '🟡';
+    const duePart = t.due_at != null ? ` — <i>${escapeHtml(formatFriendlyVi(t.due_at, timeZone, nowMs))}</i>` : '';
+    const tagsPart = t.tags?.length ? ` ${formatTagsHtml(t.tags)}` : '';
+    lines.push(`• ${icon}${badge} <code>#${t.id}</code> ${escapeHtml(t.title)}${duePart}${tagsPart}`);
+  }
+
+  if (createdTasks.length > visible.length) {
+    lines.push(`\n<i>... và ${createdTasks.length - visible.length} mục khác.</i>`);
+  }
+
+  if (truncatedCount > 0) {
+    lines.push(`\nℹ️ <i>Giới hạn tối đa 30 mục/lần (đã bỏ qua ${truncatedCount} mục vượt giới hạn).</i>`);
+  }
+
+  return lines.join('\n');
+}
+
+function buildBulkPreviewKeyboard({ validCount, invalidNoteableCount }) {
+  const kb = new InlineKeyboard();
+  if (validCount > 0) {
+    kb.text(`✅ Chỉ lưu ${validCount} mục hợp lệ`, 'imp:ok').row();
+  }
+  if (invalidNoteableCount > 0) {
+    const total = validCount + invalidNoteableCount;
+    kb.text(`📝 Lưu cả ${total} (lỗi → Note)`, 'imp:allnote').row();
+  }
+  kb.text('❌ Hủy', 'imp:cancel');
+  return kb;
+}
+
+function formatBulkPreviewCard({ validItems, invalidItems, truncatedCount = 0, timeZone, nowMs = Date.now() }) {
+  const lines = [
+    `⚠️ <b>Kiểm tra trước khi import</b> (${validItems.length} hợp lệ · ${invalidItems.length} lỗi)`,
+    ''
+  ];
+
+  if (validItems.length > 0) {
+    lines.push(`<b>✅ Hợp lệ (${validItems.length}):</b>`);
+    for (const item of validItems.slice(0, 12)) {
+      const icon = item.type === 'task' ? '📌' : '📝';
+      const duePart = item.dueAt != null ? ` — <i>${escapeHtml(formatFriendlyVi(item.dueAt, timeZone, nowMs))}</i>` : '';
+      const tagsPart = item.tags?.length ? ` ${formatTagsHtml(item.tags)}` : '';
+      lines.push(`• #${item.index} ${icon} ${escapeHtml(item.title)}${duePart}${tagsPart}`);
+    }
+    if (validItems.length > 12) {
+      lines.push(`<i>... và ${validItems.length - 12} mục hợp lệ khác.</i>`);
+    }
+    lines.push('');
+  }
+
+  lines.push(`<b>⚠️ Mục có lỗi (${invalidItems.length}):</b>`);
+  for (const bad of invalidItems.slice(0, 10)) {
+    const reason =
+      bad.status === 'invalid_time'
+        ? `Không hiểu mốc thời gian <code>${escapeHtml(bad.badExpr)}</code>`
+        : 'Thiếu nội dung tiêu đề';
+    lines.push(`• Mục #${bad.index}: ${reason} (<i>${escapeHtml(bad.rawText.slice(0, 60))}</i>)`);
+  }
+  if (invalidItems.length > 10) {
+    lines.push(`<i>... và ${invalidItems.length - 10} mục lỗi khác.</i>`);
+  }
+
+  if (truncatedCount > 0) {
+    lines.push(`\nℹ️ <i>Giới hạn tối đa 30 mục/lần (đã bỏ qua ${truncatedCount} mục vượt giới hạn).</i>`);
+  }
+
+  return lines.join('\n');
+}
+
 module.exports = {
   PRIORITY_BADGE,
   escapeHtml,
@@ -323,5 +465,12 @@ module.exports = {
   formatTodayView,
   formatWeekView,
   formatListView,
-  formatMorningDigest
+  formatMorningDigest,
+  formatDraftCard,
+  buildDraftKeyboard,
+  formatConfirmedDraftMessage,
+  buildBulkUndoKeyboard,
+  formatBulkSavedCard,
+  buildBulkPreviewKeyboard,
+  formatBulkPreviewCard
 };

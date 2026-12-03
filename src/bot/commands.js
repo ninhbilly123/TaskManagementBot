@@ -9,10 +9,14 @@ const {
   formatTaskLine,
   buildQuickDoneKeyboard
 } = require('./formatter');
+const { runPlanningFlow } = require('./aiFlow');
+const { runBulkImportFlow } = require('./bulkFlow');
 
 const PAGE_SIZE = 8;
 
 const COMMAND_MENU = [
+  { command: 'ai', description: 'Nhờ Gemini chia nhỏ mục tiêu thành task' },
+  { command: 'import', description: 'Nhập nhiều task/note cùng lúc (| hoặc ;)' },
   { command: 'today', description: 'Việc quá hạn & hôm nay' },
   { command: 'week', description: 'Lịch deadline 7 ngày tới' },
   { command: 'notes', description: 'Xem ghi chú chưa có hạn' },
@@ -28,12 +32,14 @@ const COMMAND_MENU = [
 
 function buildSettingsView(settings, config) {
   const statusIcon = settings.morning_digest_enabled ? '🟢 Đang bật' : '🔴 Đang tắt';
-  const geminiStatus = config.geminiApiKey ? '🟢 Đã cấu hình (sẵn sàng Phase 2)' : '⚪ Chưa cấu hình';
+  const geminiStatus = config.geminiApiKey
+    ? `🟢 Đã cấu hình (<code>${escapeHtml(config.geminiModel)}</code>)`
+    : '⚪ Chưa cấu hình <code>GEMINI_API_KEY</code>';
   const text =
     `⚙️ <b>CÀI ĐẶT BOT</b>\n\n` +
     `• <b>Múi giờ:</b> <code>${escapeHtml(settings.timezone)}</code>\n` +
     `• <b>Điểm danh buổi sáng:</b> ${statusIcon} lúc <code>${escapeHtml(settings.morning_digest_time)}</code>\n` +
-    `• <b>Gemini API:</b> ${geminiStatus}`;
+    `• <b>Gemini Planner:</b> ${geminiStatus}`;
 
   const kb = new InlineKeyboard()
     .text(settings.morning_digest_enabled ? '🔕 Tắt điểm danh sáng' : '🔔 Bật điểm danh sáng', 'cfg:digest:toggle')
@@ -118,7 +124,7 @@ function buildListPayload(taskRepo, chatId, { filter = 'all', page = 1, timeZone
 /**
  * Register all slash commands on the grammy Bot instance.
  */
-function registerCommands(bot, { taskRepo, settingsRepo, stateRepo, config }) {
+function registerCommands(bot, { taskRepo, settingsRepo, stateRepo, plannerService, config }) {
   bot.command(['start', 'help'], async (ctx) => {
     const helpText =
       `📌 <b>Task &amp; Deadline Bot</b>\n\n` +
@@ -128,11 +134,19 @@ function registerCommands(bot, { taskRepo, settingsRepo, stateRepo, config }) {
       `• <code>Tắt bếp @30p nữa</code>\n` +
       `• <code>#idea Ý tưởng làm tool backup</code> <i>(không có @ → lưu thành Note)</i>\n` +
       `• Chuyển tiếp (forward) tin nhắn bất kỳ vào đây để lưu nhanh\n\n` +
-      `<b>2. Quy ước ký hiệu:</b>\n` +
+      `<b>2. Nhập nhiều mục cùng lúc:</b>\n` +
+      `• <code>/import Việc 1 @mai 9h #work | Việc 2 #idea | Việc 3 @t6 17h</code>\n` +
+      `• Tự nhận diện dấu phân cách theo thứ tự <code>|</code> → <code>;</code> → xuống dòng (hỗ trợ <code>\\|</code>, tối đa 30 mục/lần)\n\n` +
+      `<b>3. Nhờ Gemini AI chia nhỏ mục tiêu:</b>\n` +
+      `• <code>/ai Hôm nay mình muốn học C++</code> (hoặc <code>/plan</code>)\n` +
+      `• AI sẽ xem lịch rảnh hiện tại và tạo <b>bản nháp</b> để bạn duyệt trước khi lưu\n\n` +
+      `<b>4. Quy ước ký hiệu:</b>\n` +
       `• Thời gian: <code>@mai 9h</code>, <code>@t6 17h</code>, <code>@25/12 10:00</code>, <code>@+30p</code>, <code>@tối nay</code>\n` +
       `• Nhãn: <code>#work</code>, <code>#study</code>, <code>#personal</code>\n` +
       `• Ưu tiên: <code>!high</code> (<code>!1</code>, tự nhắc trước 30p), <code>!med</code> (<code>!2</code>), <code>!low</code> (<code>!3</code>)\n\n` +
-      `<b>3. Lệnh quản lý:</b>\n` +
+      `<b>5. Lệnh quản lý:</b>\n` +
+      `• /import (<code>/bulk</code>) — Nhập nhiều task/note cùng lúc\n` +
+      `• /ai &lt;mục tiêu&gt; (<code>/plan</code>) — Lập kế hoạch bằng Gemini\n` +
       `• /today (<code>/t</code>) — Việc quá hạn &amp; hôm nay\n` +
       `• /week (<code>/w</code>) — Lịch 7 ngày tới\n` +
       `• /notes (<code>/n</code>) — Xem các Note chưa có hạn\n` +
@@ -143,6 +157,63 @@ function registerCommands(bot, { taskRepo, settingsRepo, stateRepo, config }) {
       `• /settings — Cài đặt điểm danh sáng &amp; múi giờ`;
 
     await sendSafe(ctx.api, ctx.chat.id, helpText);
+  });
+
+  bot.command(['import', 'bulk'], async (ctx) => {
+    const rawInput = String(ctx.match || '').trim();
+    const nowMs = Date.now();
+    const timeZone = ctx.userSettings?.timezone || config.timeZone;
+
+    if (!rawInput) {
+      stateRepo.setState(ctx.chat.id, {
+        action: 'awaiting_bulk_import',
+        ttlMs: 5 * 60 * 1000,
+        nowMs
+      });
+      return sendSafe(
+        ctx.api,
+        ctx.chat.id,
+        '📦 <b>Nhập nhiều Task / Note cùng lúc</b>\n\n' +
+          'Hãy gửi danh sách các mục ngay tin nhắn kế tiếp, ngăn cách bằng <code>|</code>, <code>;</code> hoặc xuống dòng (gõ /cancel để hủy).\n\n' +
+          '<i>Ví dụ:</i>\n' +
+          '<code>Nộp báo cáo @t6 17h #work !high | Mua dây sạc #personal | Ôn C++ @mai 20h #study</code>'
+      );
+    }
+
+    await runBulkImportFlow({
+      api: ctx.api,
+      chatId: ctx.chat.id,
+      rawInput,
+      taskRepo,
+      stateRepo,
+      timeZone,
+      nowMs
+    });
+  });
+
+  bot.command(['ai', 'plan'], async (ctx) => {
+    const goal = String(ctx.match || '').trim();
+    if (!goal) {
+      return sendSafe(
+        ctx.api,
+        ctx.chat.id,
+        '🤖 <b>Cách dùng:</b> <code>/ai &lt;mục tiêu muốn học hoặc muốn làm&gt;</code>\n' +
+          'Ví dụ: <code>/ai Hôm nay mình muốn học C++</code>'
+      );
+    }
+
+    const nowMs = Date.now();
+    const timeZone = ctx.userSettings?.timezone || config.timeZone;
+
+    await runPlanningFlow({
+      api: ctx.api,
+      chatId: ctx.chat.id,
+      stateRepo,
+      timeZone,
+      nowMs,
+      progressText: '⏳ Đang xem lịch và nhờ Gemini lập kế hoạch...',
+      execute: () => plannerService.generatePlan({ chatId: ctx.chat.id, goal, timeZone, nowMs })
+    });
   });
 
   bot.command(['today', 't'], async (ctx) => {

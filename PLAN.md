@@ -200,6 +200,10 @@ Giữ `callback_data` ngắn gọn dưới `64 bytes`; mọi thao tác đổi tr
   - `r:askdate:<taskId>` (`📅 Dời`) — Đặt `user_states = awaiting_reschedule_time` (hết hạn sau 5 phút) để user gõ giờ mới (vd `"t6 14h"`), cập nhật `tasks.due_at` & tạo lại reminder.
   - `n:saveinvalid` — Lưu nguyên văn bản thành `note` khi user xác nhận bỏ qua cảnh báo `@...` lỗi.
   - `list:<filter>:<page>` — Phân trang danh sách `/list` và `/notes` (`8–10` mục/trang).
+- **Thao tác Bulk Import (`/import`, `/bulk`):**
+  - Tự nhận diện dấu phân cách theo thứ tự `|` → `;` → `\n` (hỗ trợ `sep=<char>`, escape `\|`/`\;`, tối đa `30` mục/lần); lưu ngay trong 1 transaction nếu 100% hợp lệ, hoặc hiện Preview nếu có mục lỗi.
+  - `imp:undo` — Hoàn tác (xóa mềm) toàn bộ đợt vừa import (lưu danh sách ID trong `user_states`, TTL 10 phút).
+  - `imp:ok` / `imp:allnote` / `imp:cancel` — Xác nhận lưu phần hợp lệ, lưu cả mục lỗi thành Note, hoặc hủy đợt import khi có lỗi từng phần.
 - **Thao tác AI Draft Plan:**
   - `p:ok:<draftId>` — Atomic transaction (`pending -> confirmed`) lưu toàn bộ task còn lại trong bản nháp vào `tasks` + `reminders`.
   - `p:drop:<draftId>:<index>` — Bỏ bớt 1 task gợi ý khỏi bản nháp ngay tại chỗ (không cần gọi lại Gemini).
@@ -210,6 +214,7 @@ Giữ `callback_data` ngắn gọn dưới `64 bytes`; mọi thao tác đổi tr
 
 **Bộ lệnh `/` đăng ký qua `setMyCommands`:**
 - `/ai <mục tiêu>` (hoặc `/plan`): Gọi Gemini chia nhỏ mục tiêu/chủ đề muốn học hoặc muốn làm thành các task gợi ý.
+- `/import <danh sách>` (hoặc `/bulk`): Nhập nhiều task/note cùng lúc ngăn cách bằng `|`, `;` hoặc xuống dòng.
 - `/today` (`/t`): Việc quá hạn + việc hôm nay (có nút tick `✅`).
 - `/week` (`/w`): Lịch deadline 7 ngày tới.
 - `/notes` (`/n`): Xem các ghi chú chưa có deadline.
@@ -219,7 +224,7 @@ Giữ `callback_data` ngắn gọn dưới `64 bytes`; mọi thao tác đổi tr
 - `/export`: Kết xuất toàn bộ task/note ra file `.json` hoặc `.md` gửi thẳng qua Telegram để backup cá nhân.
 - `/settings`: Bật/tắt Morning Digest, đổi giờ gửi sáng, xem timezone, kiểm tra trạng thái `GEMINI_API_KEY`.
 - `/cancel`: Hủy thao tác đang chờ nhập liệu (`user_states`).
-- `/help`: Hướng dẫn nhanh cú pháp `@` / `#` / `!` và `/ai` kèm ví dụ.
+- `/help`: Hướng dẫn nhanh cú pháp `@` / `#` / `!`, `/import` và `/ai` kèm ví dụ.
 
 ### D. Hệ thống Gemini Planner & Tool Calling (`src/ai/`)
 Thiết kế theo mô hình **Human-in-the-loop (Read Tools + Draft Preview)** sử dụng **Google Gemini REST API**:

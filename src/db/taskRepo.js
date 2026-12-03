@@ -137,6 +137,18 @@ function createTaskRepo(db) {
       SELECT * FROM tasks
       WHERE chat_id = ? AND status != 'deleted'
       ORDER BY created_at DESC, id DESC
+    `),
+    listPendingTasksInRange: db.prepare(`
+      SELECT * FROM tasks
+      WHERE chat_id = ? AND status = 'pending' AND type = 'task' AND due_at IS NOT NULL AND due_at >= ? AND due_at < ?
+      ORDER BY due_at ASC, id ASC
+      LIMIT ?
+    `),
+    listNotesByTag: db.prepare(`
+      SELECT * FROM tasks
+      WHERE chat_id = ? AND status = 'pending' AND type = 'note' AND tags LIKE ? ESCAPE '\\'
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
     `)
   };
 
@@ -184,6 +196,75 @@ function createTaskRepo(db) {
 
         const task = hydrateTask(stmts.getById.get(taskId, chatId));
         return { task, remindersCreated };
+      });
+    },
+
+    createManyTasksOrNotes(chatId, items, { nowMs = Date.now() } = {}) {
+      return runInTransaction(db, () => {
+        const createdTasks = [];
+        let taskCount = 0;
+        let noteCount = 0;
+        let totalReminders = 0;
+
+        for (const item of items) {
+          const type = item.type === 'task' && item.dueAt != null ? 'task' : 'note';
+          const tags = Array.isArray(item.tags) ? item.tags : [];
+          const priority = item.priority || 'med';
+          const dueAt = type === 'task' ? item.dueAt : null;
+
+          const res = stmts.insertTask.run(
+            chatId,
+            type,
+            item.title,
+            item.rawText || item.title,
+            JSON.stringify(tags),
+            priority,
+            dueAt,
+            item.sourceMeta ? JSON.stringify(item.sourceMeta) : null,
+            nowMs,
+            nowMs
+          );
+          const taskId = Number(res.lastInsertRowid);
+          let remindersCreated = 0;
+
+          if (type === 'task' && dueAt != null) {
+            remindersCreated = insertInitialReminders(stmts.insertReminder, {
+              taskId,
+              chatId,
+              dueAt,
+              priority,
+              nowMs
+            });
+            taskCount += 1;
+          } else {
+            noteCount += 1;
+          }
+          totalReminders += remindersCreated;
+
+          const task = hydrateTask(stmts.getById.get(taskId, chatId));
+          createdTasks.push({ ...task, remindersCreated });
+        }
+
+        return { createdTasks, taskCount, noteCount, totalReminders };
+      });
+    },
+
+    softDeleteMany(taskIds, chatId, nowMs = Date.now()) {
+      if (!Array.isArray(taskIds) || taskIds.length === 0) {
+        return { deletedCount: 0 };
+      }
+      return runInTransaction(db, () => {
+        let deletedCount = 0;
+        for (const rawId of taskIds) {
+          const id = Number(rawId);
+          if (!Number.isInteger(id) || id <= 0) continue;
+          const res = stmts.softDelete.run(nowMs, id, chatId);
+          if (res.changes === 1) {
+            stmts.cancelReminders.run(id);
+            deletedCount += 1;
+          }
+        }
+        return { deletedCount };
       });
     },
 
@@ -292,12 +373,24 @@ function createTaskRepo(db) {
 
     exportAll(chatId) {
       return stmts.exportAll.all(chatId).map(hydrateTask);
+    },
+
+    listPendingTasksInRange(chatId, startMs, endMs, limit = 50) {
+      return stmts.listPendingTasksInRange.all(chatId, startMs, endMs, limit).map(hydrateTask);
+    },
+
+    listNotesByTag(chatId, tag, limit = 10) {
+      const cleanTag = String(tag || '').replace(/^#/, '').trim().toLowerCase();
+      if (!cleanTag) return [];
+      const pattern = `%"${escapeLike(cleanTag)}"%`;
+      return stmts.listNotesByTag.all(chatId, pattern, limit).map(hydrateTask);
     }
   };
 }
 
 module.exports = {
   createTaskRepo,
+  insertInitialReminders,
   PRE_REMINDER_THRESHOLD_MS,
   PRE_REMINDER_LEAD_MS
 };

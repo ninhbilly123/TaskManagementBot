@@ -3,6 +3,8 @@ const { parseViDateTime } = require('../parser/viDateParser');
 const { parseTaskInput } = require('../parser/taskParser');
 const { formatFriendlyVi } = require('../utils/time');
 const { escapeHtml, sendSafe, formatCreatedCard, buildCreatedKeyboard } = require('./formatter');
+const { runPlanningFlow } = require('./aiFlow');
+const { runBulkImportFlow } = require('./bulkFlow');
 
 /**
  * Extract forwarded message origin metadata across Telegram Bot API versions.
@@ -45,7 +47,7 @@ function extractForwardMeta(msg) {
 /**
  * Register message capture handler (must be registered after slash commands).
  */
-function registerCaptureHandler(bot, { taskRepo, stateRepo, config }) {
+function registerCaptureHandler(bot, { taskRepo, stateRepo, plannerService, config }) {
   bot.on('message', async (ctx) => {
     const msg = ctx.message;
     const chatId = ctx.chat?.id;
@@ -57,10 +59,6 @@ function registerCaptureHandler(bot, { taskRepo, stateRepo, config }) {
     }
 
     if (rawText.startsWith('/')) {
-      const cmd = rawText.split(/\s+/)[0].toLowerCase();
-      if (cmd === '/ai' || cmd === '/plan') {
-        return ctx.reply('ℹ️ Tính năng /ai (Gemini Planner) nằm ở Phase 2 và sẽ được tích hợp tiếp ngay sau bản Core MVP này.');
-      }
       return ctx.reply('❓ Lệnh không hợp lệ. Gõ /help để xem danh sách lệnh.');
     }
 
@@ -95,6 +93,62 @@ function registerCaptureHandler(bot, { taskRepo, stateRepo, config }) {
           `${escapeHtml(res.task.title)}\n` +
           `⏰ Hạn mới: <b>${escapeHtml(formatFriendlyVi(res.task.due_at, timeZone, nowMs))}</b>`
       );
+    }
+
+    if (activeState && activeState.action === 'awaiting_bulk_import') {
+      stateRepo.clearState(chatId);
+      return runBulkImportFlow({
+        api: ctx.api,
+        chatId,
+        rawInput: rawText,
+        taskRepo,
+        stateRepo,
+        timeZone,
+        nowMs
+      });
+    }
+
+    if (activeState && activeState.action === 'awaiting_plan_revision' && plannerService) {
+      stateRepo.clearState(chatId);
+      return runPlanningFlow({
+        api: ctx.api,
+        chatId,
+        stateRepo,
+        timeZone,
+        nowMs,
+        progressText: `⏳ Đang chỉnh sửa kế hoạch #${activeState.targetId}...`,
+        execute: () =>
+          plannerService.reviseDraft({
+            chatId,
+            draftId: activeState.targetId,
+            instruction: rawText,
+            timeZone,
+            nowMs
+          })
+      });
+    }
+
+    if (activeState && activeState.action === 'awaiting_ai_clarification' && plannerService) {
+      const priorGoal = activeState.payload?.goal || '';
+      const conversation = activeState.payload?.conversation || [];
+      stateRepo.clearState(chatId);
+      return runPlanningFlow({
+        api: ctx.api,
+        chatId,
+        stateRepo,
+        timeZone,
+        nowMs,
+        progressText: '⏳ Đang lập kế hoạch theo thông tin bạn vừa bổ sung...',
+        execute: () =>
+          plannerService.continueClarification({
+            chatId,
+            answer: rawText,
+            priorGoal,
+            conversation,
+            timeZone,
+            nowMs
+          })
+      });
     }
 
     // 2. Normal capture (rule-based format + forward support)
